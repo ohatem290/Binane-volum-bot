@@ -1,0 +1,140 @@
+
+#!/usr/bin/env python3
+import asyncio
+import aiohttp
+import os
+import logging
+from datetime import datetime
+from collections import defaultdict
+from typing import Dict, List, Tuple, Optional
+import time
+
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "8631345435:AAFxGyXzcsfmL7Lzj4YOYt2jAvU4A2xFb8Y")
+TELEGRAM_CHAT_ID = int(os.getenv("TELEGRAM_CHAT_ID", "5330491738"))
+BINANCE_API_URLS = ["https://api.binance.com/api/v3", "https://api1.binance.com/api/v3", "https://api2.binance.com/api/v3"]
+REFRESH_INTERVAL = 30
+MIN_SPIKE_THRESHOLD = 300
+ALERT_COOLDOWN = 300
+MAX_RETRIES = 3
+TIMEOUT = 10
+
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+logger = logging.getLogger(__name__)
+last_alert_times: Dict[str, float] = {}
+
+async def fetch_with_retry(session, url, params=None):
+    for attempt in range(MAX_RETRIES):
+        try:
+            async with session.get(url, params=params, timeout=aiohttp.ClientTimeout(total=TIMEOUT)) as resp:
+                if resp.status == 200:
+                    return await resp.json()
+        except:
+            pass
+        if attempt < MAX_RETRIES - 1:
+            await asyncio.sleep(1)
+    return None
+
+async def fetch_trading_pairs():
+    try:
+        async with aiohttp.ClientSession() as session:
+            for api_url in BINANCE_API_URLS:
+                data = await fetch_with_retry(session, f"{api_url}/exchangeInfo")
+                if data:
+                    pairs = [s["symbol"] for s in data.get("symbols", []) if s["symbol"].endswith("USDT") and s["status"] == "TRADING"]
+                    logger.info(f"✅ Found {len(pairs)} USDT pairs")
+                    return pairs
+    except:
+        pass
+    return []
+
+async def fetch_kline_data(session, symbol):
+    try:
+        for api_url in BINANCE_API_URLS:
+            klines_data = await fetch_with_retry(session, f"{api_url}/klines", {"symbol": symbol, "interval": "5m", "limit": 5})
+            if klines_data and len(klines_data) >= 2:
+                current = klines_data[-1]
+                current_price = float(current[4])
+                current_volume = float(current[7])
+                prev_volumes = [float(k[7]) for k in klines_data[:-1]]
+                avg_volume = sum(prev_volumes) / len(prev_volumes)
+                ticker_data = await fetch_with_retry(session, f"{api_url}/ticker/24hr", {"symbol": symbol})
+                price_change = float(ticker_data.get("priceChangePercent", 0)) if ticker_data else 0
+                return (current_price, price_change, current_volume, avg_volume)
+    except:
+        pass
+    return None
+
+async def send_telegram_message(text):
+    try:
+        async with aiohttp.ClientSession() as session:
+            url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+            async with session.post(url, json={"chat_id": TELEGRAM_CHAT_ID, "text": text, "parse_mode": "HTML"}) as resp:
+                return resp.status == 200
+    except:
+        return False
+
+def format_alert_message(symbol, current_price, price_change, volume_spike, current_volume, avg_volume):
+    emoji = "🚨" if volume_spike >= 1000 else "⚠️" if volume_spike >= 500 else "📈"
+    price_emoji = "📗" if price_change >= 0 else "📕"
+    return f"""{emoji} <b>Volume Spike Alert!</b>
+
+<b>Pair:</b> <code>{symbol}</code>
+<b>Price:</b> ${current_price:.8f}
+{price_emoji} <b>24h:</b> {price_change:+.2f}%
+
+<b>📊 Volume:</b>
+• Current: {current_volume:,.0f}
+• Average: {avg_volume:,.0f}
+• Spike: <code>{volume_spike:.0f}%</code>
+
+<a href="https://www.binance.com/en/trade/{symbol}">📱 Trade on Binance</a>"""
+
+async def check_volume_spikes(pairs, session):
+    current_time = time.time()
+    alerts_sent = 0
+    for i in range(0, len(pairs), 10):
+        batch = pairs[i:i+10]
+        results = await asyncio.gather(*[fetch_kline_data(session, symbol) for symbol in batch], return_exceptions=True)
+        for symbol, result in zip(batch, results):
+            if result and result[3] > 0:
+                volume_spike = ((result[2] - result[3]) / result[3]) * 100
+                if volume_spike >= MIN_SPIKE_THRESHOLD and (current_time - last_alert_times.get(symbol, 0)) >= ALERT_COOLDOWN:
+                    message = format_alert_message(symbol, result[0], result[1], volume_spike, result[2], result[3])
+                    if await send_telegram_message(message):
+                        last_alert_times[symbol] = current_time
+                        alerts_sent += 1
+                        await asyncio.sleep(0.3)
+    return alerts_sent
+
+async def main_loop(pairs):
+    await send_telegram_message(f"""✅ <b>Binance Volume Monitor Started</b>
+
+📊 Monitoring: {len(pairs)} USDT pairs
+⏱️ Update Interval: {REFRESH_INTERVAL}s
+📈 Spike Threshold: {MIN_SPIKE_THRESHOLD}%
+
+Time: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}""")
+    
+    cycle = 0
+    while True:
+        try:
+            cycle += 1
+            logger.info(f"📍 Cycle #{cycle}")
+            async with aiohttp.ClientSession() as session:
+                alerts = await check_volume_spikes(pairs, session)
+                logger.info(f"✅ Sent {alerts} alerts" if alerts > 0 else "ℹ️ No alerts")
+            await asyncio.sleep(REFRESH_INTERVAL)
+        except Exception as e:
+            logger.error(f"Error: {e}")
+            await asyncio.sleep(REFRESH_INTERVAL)
+
+async def main():
+    logger.info("🤖 Binance Volume Monitor Bot Starting...")
+    pairs = await fetch_trading_pairs()
+    if not pairs:
+        logger.error("Failed to fetch pairs")
+        return
+    await main_loop(pairs)
+
+if __name__ == "__main__":
+    asyncio.run(main())
